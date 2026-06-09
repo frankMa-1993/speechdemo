@@ -1,0 +1,96 @@
+/**
+ * native-speech 统一接口定义
+ *
+ * 双端均实现以下能力：
+ *  - 检测识别服务是否可用
+ *  - 检查 / 申请麦克风（及 iOS 语音识别）权限
+ *  - 开始 / 停止连续实时识别
+ *  - 通过回调持续返回中间结果（partial）与最终结果（final）、错误、状态
+ */
+
+/**
+ * 识别语言。Android 形如 "zh-CN"，iOS 形如 "zh-CN" / "zh_CN" 均做兼容处理。
+ */
+export type SpeechLocale = string
+
+/**
+ * 识别结果回调参数
+ */
+export type SpeechResult = {
+	/** 当前识别文本（partial 为实时片段，final 为该句最终结果） */
+	text : string
+	/** 是否为最终结果。true 表示一句话结束的确定结果 */
+	isFinal : boolean
+}
+
+/**
+ * 错误回调参数
+ */
+export type SpeechError = {
+	/** 错误码，便于上层针对性处理与降级（详见 README 错误码表） */
+	code : number
+	/** 人类可读的错误描述 */
+	message : string
+}
+
+/**
+ * 识别引擎状态
+ */
+export type SpeechStatus = {
+	/**
+	 * ready      引擎已就绪
+	 * listening  正在监听录音
+	 * speaking   检测到用户开始说话
+	 * stopped    已停止
+	 */
+	state : string
+	/** 实时音量（0~1），用于绘制波形/分贝，部分平台可能恒为 0 */
+	volume : number
+}
+
+/**
+ * 开始识别的参数
+ */
+export type StartOptions = {
+	/** 识别语言，默认 "zh-CN" */
+	locale ?: SpeechLocale
+	/** 是否连续识别（静音/超时后自动重启），默认 true */
+	continuous ?: boolean
+	/** 是否返回中间结果，默认 true */
+	partialResults ?: boolean
+	/** 是否自动添加标点（iOS16+ / 部分 Android 引擎支持），默认 true */
+	punctuation ?: boolean
+	/** iOS 是否强制端侧识别（不走苹果服务器），默认 false */
+	preferOnDevice ?: boolean
+
+	/** 状态回调 */
+	onStart ?: (status : SpeechStatus) => void
+	/** 结果回调（中间结果 + 最终结果） */
+	onResult ?: (res : SpeechResult) => void
+	/** 音量回调（用于波形显示） */
+	onVolume ?: (volume : number) => void
+	/** 错误回调 */
+	onError ?: (err : SpeechError) => void
+	/** 真正停止（含连续模式被关闭）回调 */
+	onStop ?: () => void
+}
+
+export type StartSpeech = (options : StartOptions) => void
+export type StopSpeech = () => void
+export type DestroySpeech = () => void
+export type IsAvailable = () => boolean
+
+/**
+ * 权限申请结果
+ */
+export type PermissionResult = {
+	/** 是否已全部授权 */
+	granted : boolean
+	/** 麦克风是否授权 */
+	microphone : boolean
+	/** 语音识别是否授权（iOS 独有，Android 恒为 true） */
+	speech : boolean
+}
+
+export type RequestPermission = (callback : (res : PermissionResult) => void) => void
+export type CheckPermission = (callback : (res : PermissionResult) => void) => void

@@ -1,0 +1,308 @@
+/**
+ * Android 端实现：基于系统原生 android.speech.SpeechRecognizer
+ *
+ * 关键设计（规避官方已知坑）：
+ *  1. SpeechRecognizer 所有方法必须在主线程调用 —— 统一通过 mainHandler.post 投递。
+ *  2. 该 API 不为连续识别设计，静音/超时会触发 ERROR_NO_MATCH / ERROR_SPEECH_TIMEOUT
+ *     自动结束 —— 在 onResults / onError 回调里按状态机自动重启 startListening。
+ *  3. 用完或重建前必须 destroy()，避免资源泄漏。
+ *  4. 通过 isRecognitionAvailable 检测设备是否有可用识别服务，无则降级提示。
+ */
+
+import SpeechRecognizer from 'android.speech.SpeechRecognizer';
+import RecognizerIntent from 'android.speech.RecognizerIntent';
+import RecognitionListener from 'android.speech.RecognitionListener';
+import Intent from 'android.content.Intent';
+import Bundle from 'android.os.Bundle';
+import Handler from 'android.os.Handler';
+import Looper from 'android.os.Looper';
+import Manifest from 'android.Manifest';
+
+import {
+	StartOptions,
+	PermissionResult,
+	SpeechResult,
+	SpeechError,
+	SpeechStatus
+} from '../interface.uts';
+
+// ============ 模块级状态 ============
+let recognizer : SpeechRecognizer | null = null;
+let recognizerIntent : Intent | null = null;
+let currentOptions : StartOptions | null = null;
+// 是否处于"用户希望持续识别"状态（连续模式的总开关）
+let isActive : boolean = false;
+// 是否正在一次 startListening 会话中，避免重复 start
+let isListening : boolean = false;
+// 主线程 Handler
+const mainHandler = new Handler(Looper.getMainLooper());
+
+const RECORD_AUDIO : string = Manifest.permission.RECORD_AUDIO;
+
+// ============ 工具：错误码转可读信息 ============
+function mapErrorMessage(error : number) : string {
+	switch (error) {
+		case SpeechRecognizer.ERROR_AUDIO: return '音频录制错误';
+		case SpeechRecognizer.ERROR_CLIENT: return '客户端错误';
+		case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS: return '麦克风权限不足';
+		case SpeechRecognizer.ERROR_NETWORK: return '网络错误';
+		case SpeechRecognizer.ERROR_NETWORK_TIMEOUT: return '网络超时';
+		case SpeechRecognizer.ERROR_NO_MATCH: return '未识别到语音';
+		case SpeechRecognizer.ERROR_RECOGNIZER_BUSY: return '识别服务繁忙';
+		case SpeechRecognizer.ERROR_SERVER: return '识别服务端错误';
+		case SpeechRecognizer.ERROR_SPEECH_TIMEOUT: return '无语音输入超时';
+		default: return '未知错误(' + error.toString() + ')';
+	}
+}
+
+// 这些错误在连续模式下属于"正常静音/无结果"，应当静默重启而非打断用户
+function isRecoverableError(error : number) : boolean {
+	return error == SpeechRecognizer.ERROR_NO_MATCH
+		|| error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+		|| error == SpeechRecognizer.ERROR_CLIENT
+		|| error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY;
+}
+
+// ============ 识别监听器 ============
+class SpeechListener implements RecognitionListener {
+
+	override onReadyForSpeech(params : Bundle | null) : void {
+		isListening = true;
+		const cb = currentOptions?.onStart;
+		if (cb != null) {
+			cb({ state: 'listening', volume: 0 } as SpeechStatus);
+		}
+	}
+
+	override onBeginningOfSpeech() : void {
+		const cb = currentOptions?.onStart;
+		if (cb != null) {
+			cb({ state: 'speaking', volume: 0 } as SpeechStatus);
+		}
+	}
+
+	override onRmsChanged(rmsdB : number) : void {
+		// rmsdB 范围大致 -2 ~ 10，归一化到 0~1
+		let v = (rmsdB + 2.0) / 12.0;
+		if (v < 0) v = 0;
+		if (v > 1) v = 1;
+		const cb = currentOptions?.onVolume;
+		if (cb != null) {
+			cb(v);
+		}
+	}
+
+	override onBufferReceived(buffer : ByteArray | null) : void { }
+
+	override onEndOfSpeech() : void {
+		isListening = false;
+	}
+
+	override onError(error : number) : void {
+		isListening = false;
+		if (isActive && isRecoverableError(error)) {
+			// 连续模式下的静音/无结果：静默重启
+			restartListening();
+			return;
+		}
+		const cb = currentOptions?.onError;
+		if (cb != null) {
+			cb({ code: error, message: mapErrorMessage(error) } as SpeechError);
+		}
+		// 不可恢复错误：尝试重建后重启（若仍处于激活态）
+		if (isActive) {
+			recreateAndRestart();
+		}
+	}
+
+	override onResults(results : Bundle | null) : void {
+		emitResult(results, true);
+		// 连续模式：一句话结束后立即重启，继续监听下一句
+		if (isActive) {
+			restartListening();
+		}
+	}
+
+	override onPartialResults(partialResults : Bundle | null) : void {
+		emitResult(partialResults, false);
+	}
+
+	override onEvent(eventType : number, params : Bundle | null) : void { }
+}
+
+function emitResult(bundle : Bundle | null, isFinal : boolean) : void {
+	if (bundle == null) return;
+	const list = bundle.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+	if (list == null || list.size == 0) return;
+	const text = list.get(0);
+	if (text == null || text.length == 0) return;
+	const cb = currentOptions?.onResult;
+	if (cb != null) {
+		cb({ text: text, isFinal: isFinal } as SpeechResult);
+	}
+}
+
+// ============ 内部：构建 Intent ============
+function buildIntent(options : StartOptions) : Intent {
+	const intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+	intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+
+	const locale = options.locale != null ? options.locale! : 'zh-CN';
+	intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, locale);
+	intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, locale);
+
+	const partial = options.partialResults != null ? options.partialResults! : true;
+	intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, partial);
+	intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+
+	const ctx = UTSAndroid.getAppContext();
+	if (ctx != null) {
+		intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, ctx.getPackageName());
+	}
+	// 缩短静音判定，提升连续识别的实时性（部分 ROM 支持）
+	intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500);
+	intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500);
+	return intent;
+}
+
+// ============ 内部：在主线程重启监听 ============
+function restartListening() : void {
+	if (!isActive) return;
+	mainHandler.postDelayed(() => {
+		if (!isActive) return;
+		if (recognizer == null || recognizerIntent == null) return;
+		if (isListening) return;
+		try {
+			recognizer!.startListening(recognizerIntent!);
+		} catch (e) {
+			// 启动失败则尝试重建
+			recreateAndRestart();
+		}
+	}, 200);
+}
+
+// ============ 内部：销毁并重建识别器后重启 ============
+function recreateAndRestart() : void {
+	mainHandler.post(() => {
+		destroyRecognizerInternal();
+		if (!isActive) return;
+		createRecognizerInternal();
+		restartListening();
+	});
+}
+
+function createRecognizerInternal() : void {
+	const ctx = UTSAndroid.getAppContext();
+	if (ctx == null) return;
+	recognizer = SpeechRecognizer.createSpeechRecognizer(ctx);
+	recognizer!.setRecognitionListener(new SpeechListener());
+}
+
+function destroyRecognizerInternal() : void {
+	isListening = false;
+	if (recognizer != null) {
+		try {
+			recognizer!.cancel();
+			recognizer!.destroy();
+		} catch (e) { }
+		recognizer = null;
+	}
+}
+
+// ============ 对外 API ============
+
+/**
+ * 识别服务是否可用
+ */
+export function isAvailable() : boolean {
+	const ctx = UTSAndroid.getAppContext();
+	if (ctx == null) return false;
+	return SpeechRecognizer.isRecognitionAvailable(ctx);
+}
+
+/**
+ * 检查权限（Android 仅麦克风）
+ */
+export function checkPermission(callback : (res : PermissionResult) => void) : void {
+	const activity = UTSAndroid.getUniActivity();
+	let granted = false;
+	if (activity != null) {
+		granted = UTSAndroid.checkSystemPermissionGranted(activity!, [RECORD_AUDIO]);
+	}
+	callback({ granted: granted, microphone: granted, speech: true } as PermissionResult);
+}
+
+/**
+ * 申请权限（Android 仅麦克风）
+ */
+export function requestPermission(callback : (res : PermissionResult) => void) : void {
+	const activity = UTSAndroid.getUniActivity();
+	if (activity == null) {
+		callback({ granted: false, microphone: false, speech: true } as PermissionResult);
+		return;
+	}
+	UTSAndroid.requestSystemPermission(activity!, [RECORD_AUDIO],
+		(allRight : boolean, grantedList : string[]) => {
+			callback({ granted: allRight, microphone: allRight, speech: true } as PermissionResult);
+		},
+		(doNotAskAgain : boolean, grantedList : string[]) => {
+			callback({ granted: false, microphone: false, speech: true } as PermissionResult);
+		}
+	);
+}
+
+/**
+ * 开始连续实时识别
+ */
+export function startSpeech(options : StartOptions) : void {
+	currentOptions = options;
+
+	if (!isAvailable()) {
+		const cb = options.onError;
+		if (cb != null) {
+			cb({ code: -1, message: '当前设备无可用的系统语音识别服务（可能缺少 Google 语音服务或系统识别引擎）' } as SpeechError);
+		}
+		return;
+	}
+
+	isActive = true;
+	mainHandler.post(() => {
+		destroyRecognizerInternal();
+		createRecognizerInternal();
+		recognizerIntent = buildIntent(options);
+		try {
+			recognizer!.startListening(recognizerIntent!);
+		} catch (e) {
+			const cb = options.onError;
+			if (cb != null) {
+				cb({ code: -2, message: '启动识别失败：' + e.toString() } as SpeechError);
+			}
+		}
+	});
+}
+
+/**
+ * 停止识别
+ */
+export function stopSpeech() : void {
+	isActive = false;
+	mainHandler.post(() => {
+		destroyRecognizerInternal();
+		const cb = currentOptions?.onStop;
+		if (cb != null) {
+			cb();
+		}
+	});
+}
+
+/**
+ * 释放资源
+ */
+export function destroySpeech() : void {
+	isActive = false;
+	mainHandler.post(() => {
+		destroyRecognizerInternal();
+		currentOptions = null;
+		recognizerIntent = null;
+	});
+}

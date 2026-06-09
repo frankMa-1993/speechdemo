@@ -1,0 +1,36 @@
+/**
+ * 非 App 平台（H5 / 小程序）兜底实现。
+ * 本插件能力依赖系统原生语音识别，仅支持 App-Android / App-iOS。
+ * 在其它平台调用会通过 onError 返回"不支持"提示，保证工程整体可编译运行。
+ */
+
+import {
+	StartOptions,
+	PermissionResult,
+	SpeechError
+} from './interface.uts';
+
+const NOT_SUPPORTED = '当前平台不支持系统原生语音识别，请在 Android / iOS App 端运行';
+
+export function isAvailable() : boolean {
+	return false;
+}
+
+export function checkPermission(callback : (res : PermissionResult) => void) : void {
+	callback({ granted: false, microphone: false, speech: false } as PermissionResult);
+}
+
+export function requestPermission(callback : (res : PermissionResult) => void) : void {
+	callback({ granted: false, microphone: false, speech: false } as PermissionResult);
+}
+
+export function startSpeech(options : StartOptions) : void {
+	const cb = options.onError;
+	if (cb != null) {
+		cb({ code: -100, message: NOT_SUPPORTED } as SpeechError);
+	}
+}
+
+export function stopSpeech() : void { }
+
+export function destroySpeech() : void { }

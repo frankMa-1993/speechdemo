@@ -1,0 +1,250 @@
+/**
+ * iOS 端实现：基于系统原生 Speech 框架 SFSpeechRecognizer + AVAudioEngine
+ *
+ * 关键设计（规避官方已知坑）：
+ *  1. SFSpeechRecognizer 单次识别有 ~1 分钟硬上限，超时会被系统终止 ——
+ *     在 result.isFinal / error 回调里自动重启音频引擎与识别请求，实现连续转写。
+ *  2. recognitionRequest / recognitionTask 使用类（模块）级变量，重启前先
+ *     removeTap(onBus:0) + audioEngine.reset()，避免内存泄漏/卡死。
+ *  3. shouldReportPartialResults = true 获取实时中间结果；iOS16+ 自动标点。
+ *  4. 监听 AVAudioSession 中断（来电等）并停止，避免异常状态。
+ *  5. 需要 NSMicrophoneUsageDescription 与 NSSpeechRecognitionUsageDescription 两项权限。
+ */
+
+import { SFSpeechRecognizer, SFSpeechAudioBufferRecognitionRequest, SFSpeechRecognitionTask, SFSpeechRecognizerAuthorizationStatus } from 'Speech';
+import { AVAudioEngine, AVAudioSession, AVAudioPCMBuffer, AVAudioTime } from 'AVFoundation';
+import { Locale } from 'Foundation';
+
+import {
+	StartOptions,
+	PermissionResult,
+	SpeechResult,
+	SpeechError,
+	SpeechStatus
+} from '../interface.uts';
+
+// ============ 模块级状态 ============
+let speechRecognizer : SFSpeechRecognizer | null = null;
+let recognitionRequest : SFSpeechAudioBufferRecognitionRequest | null = null;
+let recognitionTask : SFSpeechRecognitionTask | null = null;
+const audioEngine = new AVAudioEngine();
+
+let currentOptions : StartOptions | null = null;
+let isActive : boolean = false;
+
+// ============ 工具 ============
+function buildLocale(localeStr : string) : Locale {
+	// 兼容 zh-CN / zh_CN
+	return new Locale(identifier = localeStr);
+}
+
+function emitError(code : number, message : string) : void {
+	const cb = currentOptions?.onError;
+	if (cb != null) {
+		cb({ code: code, message: message } as SpeechError);
+	}
+}
+
+// ============ 对外 API ============
+
+/**
+ * 识别服务是否可用
+ */
+export function isAvailable() : boolean {
+	const locale = buildLocale('zh-CN');
+	const r = new SFSpeechRecognizer(locale = locale);
+	if (r == null) return false;
+	return r!.isAvailable;
+}
+
+/**
+ * 检查权限（麦克风 + 语音识别）
+ */
+export function checkPermission(callback : (res : PermissionResult) => void) : void {
+	const speechStatus = SFSpeechRecognizer.authorizationStatus();
+	const speechGranted = speechStatus == SFSpeechRecognizerAuthorizationStatus.authorized;
+
+	const session = AVAudioSession.sharedInstance();
+	const micStatus = session.recordPermission;
+	// AVAudioSession.RecordPermission.granted
+	const micGranted = micStatus == AVAudioSession.RecordPermission.granted;
+
+	callback({
+		granted: speechGranted && micGranted,
+		microphone: micGranted,
+		speech: speechGranted
+	} as PermissionResult);
+}
+
+/**
+ * 申请权限（先语音识别，再麦克风）
+ */
+export function requestPermission(callback : (res : PermissionResult) => void) : void {
+	SFSpeechRecognizer.requestAuthorization((authStatus : SFSpeechRecognizerAuthorizationStatus) => {
+		const speechGranted = authStatus == SFSpeechRecognizerAuthorizationStatus.authorized;
+		const session = AVAudioSession.sharedInstance();
+		session.requestRecordPermission((micGranted : boolean) => {
+			// 回到主线程回调
+			DispatchQueue.main.async(execute = () => {
+				callback({
+					granted: speechGranted && micGranted,
+					microphone: micGranted,
+					speech: speechGranted
+				} as PermissionResult);
+			});
+		});
+	});
+}
+
+/**
+ * 开始连续实时识别
+ */
+export function startSpeech(options : StartOptions) : void {
+	currentOptions = options;
+
+	const localeStr = options.locale != null ? options.locale! : 'zh-CN';
+	speechRecognizer = new SFSpeechRecognizer(locale = buildLocale(localeStr));
+
+	if (speechRecognizer == null || !speechRecognizer!.isAvailable) {
+		emitError(-1, '当前设备语音识别不可用（请检查系统语言/网络或稍后重试）');
+		return;
+	}
+
+	isActive = true;
+	startSession();
+}
+
+/**
+ * 内部：启动一次识别会话（音频引擎 + 识别请求 + 任务）
+ */
+function startSession() : void {
+	if (!isActive) return;
+
+	// 先彻底清理上一轮
+	cleanupSession();
+
+	const session = AVAudioSession.sharedInstance();
+	try {
+		session.setCategory(AVAudioSession.Category.record, mode = AVAudioSession.Mode.measurement, options = AVAudioSession.CategoryOptions.duckOthers);
+		session.setActive(true, options = AVAudioSession.SetActiveOptions.notifyOthersOnDeactivation);
+	} catch (e) {
+		emitError(-3, '音频会话初始化失败：' + `${e}`);
+		return;
+	}
+
+	recognitionRequest = new SFSpeechAudioBufferRecognitionRequest();
+	if (recognitionRequest == null) {
+		emitError(-4, '创建识别请求失败');
+		return;
+	}
+	const partial = currentOptions?.partialResults != null ? currentOptions!.partialResults! : true;
+	recognitionRequest!.shouldReportPartialResults = partial;
+
+	const preferOnDevice = currentOptions?.preferOnDevice != null ? currentOptions!.preferOnDevice! : false;
+	if (preferOnDevice && speechRecognizer!.supportsOnDeviceRecognition) {
+		recognitionRequest!.requiresOnDeviceRecognition = true;
+	}
+
+	// iOS16+ 自动标点
+	const punctuation = currentOptions?.punctuation != null ? currentOptions!.punctuation! : true;
+	if (punctuation && UTSiOS.available('iOS 16.0, *')) {
+		recognitionRequest!.addsPunctuation = true;
+	}
+
+	const inputNode = audioEngine.inputNode;
+	const recordingFormat = inputNode.outputFormat(forBus = 0);
+	inputNode.installTap(onBus = 0, bufferSize = 1024, format = recordingFormat, block = (buffer : AVAudioPCMBuffer, when : AVAudioTime) => {
+		recognitionRequest?.append(buffer);
+	});
+
+	audioEngine.prepare();
+	try {
+		audioEngine.start();
+	} catch (e) {
+		emitError(-5, '音频引擎启动失败：' + `${e}`);
+		return;
+	}
+
+	// 通知上层已开始
+	const startCb = currentOptions?.onStart;
+	if (startCb != null) {
+		startCb({ state: 'listening', volume: 0 } as SpeechStatus);
+	}
+
+	recognitionTask = speechRecognizer!.recognitionTask(with = recognitionRequest!, resultHandler = (result : SFSpeechRecognitionResult | null, error : NSError | null) => {
+		let isFinal = false;
+
+		if (result != null) {
+			const text = result!.bestTranscription.formattedString;
+			isFinal = result!.isFinal;
+			const cb = currentOptions?.onResult;
+			if (cb != null) {
+				cb({ text: text, isFinal: isFinal } as SpeechResult);
+			}
+		}
+
+		if (error != null || isFinal) {
+			// 一句话结束或达到 ~1 分钟上限/出错：清理并在连续模式下重启
+			cleanupSession();
+			if (isActive) {
+				// 稍作延时再重启，避免与系统资源回收竞争
+				DispatchQueue.main.asyncAfter(deadline = DispatchTime.now() + 0.2, execute = () => {
+					if (isActive) {
+						startSession();
+					}
+				});
+			} else {
+				const stopCb = currentOptions?.onStop;
+				if (stopCb != null) {
+					stopCb();
+				}
+			}
+		}
+	});
+}
+
+/**
+ * 内部：清理一次会话资源（不改变 isActive）
+ */
+function cleanupSession() : void {
+	if (audioEngine.isRunning) {
+		audioEngine.stop();
+	}
+	const inputNode = audioEngine.inputNode;
+	inputNode.removeTap(onBus = 0);
+
+	if (recognitionRequest != null) {
+		recognitionRequest!.endAudio();
+		recognitionRequest = null;
+	}
+	if (recognitionTask != null) {
+		recognitionTask!.cancel();
+		recognitionTask = null;
+	}
+}
+
+/**
+ * 停止识别
+ */
+export function stopSpeech() : void {
+	isActive = false;
+	cleanupSession();
+	const session = AVAudioSession.sharedInstance();
+	try {
+		session.setActive(false, options = AVAudioSession.SetActiveOptions.notifyOthersOnDeactivation);
+	} catch (e) { }
+	const stopCb = currentOptions?.onStop;
+	if (stopCb != null) {
+		stopCb();
+	}
+}
+
+/**
+ * 释放资源
+ */
+export function destroySpeech() : void {
+	isActive = false;
+	cleanupSession();
+	speechRecognizer = null;
+	currentOptions = null;
+}
